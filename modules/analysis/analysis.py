@@ -120,6 +120,24 @@ def _persist_dashboard(res, txt, cmp_out=None):
         log_line(f"dashboard 落盘异常: {e}")
 
 
+def _progress_heartbeat(stop_event, start=5, end=52, hint_seconds=24):
+    """
+    构建宇宙是同步阻塞调用（约 20 秒，首次读全市场 .day + gbbq 前复权），
+    期间主流程不更新 ANALYSIS，前端 SSE 会一直收到 5%，用户误以为卡死。
+    本线程在阻塞期间按估计时间推进进度并明示已耗时；current_candidates 返回后
+    由 finally 里的 stop_event.set() 收回控制权，绝不覆盖后续真实进度。
+    """
+    import time
+    t0 = time.time()
+    while not stop_event.wait(0.8):
+        elapsed = time.time() - t0
+        pct = min(end, start + int(elapsed / hint_seconds * (end - start)))
+        ANALYSIS["percent"] = pct
+        ANALYSIS["message"] = (
+            f"构建宇宙 (读取通达信 .day 前复权)... 已用 {int(elapsed)}s，首次约需 20-30s"
+        )
+
+
 def run_analyze(force_refresh=False, auto_track=False):
     """后台线程入口。"""
     try:
@@ -132,7 +150,14 @@ def run_analyze(force_refresh=False, auto_track=False):
         cash = settings.get("cash", 50000)
         N = settings.get("N", 4)
 
-        res = R.current_candidates(scheme="B", cash=cash, N=N)
+        # 心跳线程只在 current_candidates 阻塞期间工作，之后立即停止
+        stop_hb = threading.Event()
+        hb = threading.Thread(target=_progress_heartbeat, args=(stop_hb,), daemon=True)
+        hb.start()
+        try:
+            res = R.current_candidates(scheme="B", cash=cash, N=N)
+        finally:
+            stop_hb.set()
         ANALYSIS["percent"] = 60
         ANALYSIS["message"] = "生成持仓操作卡..."
 
