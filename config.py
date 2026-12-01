@@ -42,6 +42,7 @@ CIRCUIT_RESET_S = 60     # 熔断恢复时间（s）
 CIRCUIT_HALF_OPEN = 1    # 半开态放行请求数
 RATE_LIMIT_EM = 2.0      # 东财限流（req/s）
 RATE_LIMIT_TX = 5.0      # 腾讯限流（req/s）
+RATE_LIMIT_SINA = 1.5    # 新浪限流（req/s）；清单拉取 ~56 页，保守限速防 403/断连
 RETRY_MAX = 3            # 重试次数
 RETRY_BACKOFF = (1, 2, 4)  # 指数退避（s）
 
