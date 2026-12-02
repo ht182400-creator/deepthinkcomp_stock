@@ -597,6 +597,19 @@ async def api_stock_shareholders(code: str = "sh600519"):
         return {"error": str(e)}
 
 
+@app.get("/api/stock/lhb")
+async def api_stock_lhb(code: str = "sh600519", limit: int = 5):
+    """个股龙虎榜历史（date/amount/explain/change_pct），单数据轻量接口。"""
+    code = code.strip().lower()
+    try:
+        from sources.company import get_lhb
+        rows = get_lhb(code, limit=max(1, min(limit, 20))) or []
+        return {"rows": rows, "count": len(rows)}
+    except Exception as e:
+        LOG.error("api/stock/lhb %s 失败: %s", code, e)
+        return {"error": str(e)}
+
+
 @app.get("/api/stock/news")
 async def api_stock_news(code: str = "sh600519", limit: int = 10):
     """新闻公告。"""
