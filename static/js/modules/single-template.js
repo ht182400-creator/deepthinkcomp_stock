@@ -114,7 +114,7 @@ export const SINGLE_HTML = `
     </section>
   </div>
 
-  <footer class="muted">每 30 秒自动刷新 · 数据源：腾讯自选股（主力资金来自东方财富） · K 线首次加载需 5-10s（下载 westock-data-skillhub 包）</footer>
+  <footer class="muted">每 30 秒自动刷新 · 数据源：腾讯自选股（主力资金来自东方财富） · K 线优先本地通达信，缺失时才用 npx 补全（结果缓存 24h，不会每次下载）</footer>
 </div>
 
 <!-- 历史分时小图模态（K 线双击/回车弹出） -->
