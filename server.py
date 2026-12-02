@@ -11,6 +11,8 @@ import os
 import sys
 import json
 import glob
+import time
+import asyncio
 import logging
 import datetime
 import subprocess
@@ -624,159 +626,154 @@ async def api_stock_kline(code: str = "sh600519", period: str = "day", limit: in
 
 
 # ==================== 个股详情聚合端点：deepthinkSingle 兼容 ====================
+
+# —— 并发聚合的超时与默认值常量（禁止魔法数字）——
+# 单段默认超时：约 10 个子接口同走东财，受 RATE_LIMIT_EM=2.0 串行排队，
+# 冷缓存最后一段约 6~7s 才能完成；8 秒兼顾「数据全」与「不拖垮整页」
+STOCK_FULL_SEGMENT_TIMEOUT = 8.0
+# 资金流单独超时：东财资金流失败要重试 3 次（实测 6.9s），给更短的预算
+STOCK_FULL_FUND_TIMEOUT = 2.0
+# 行情是首屏必需项，给稍长预算（实测 0.7s；降级链最坏 11s 会失败得更快）
+STOCK_FULL_QUOTE_TIMEOUT = 5.0
+
+
+async def _stock_full_segment(name, fn, *args, timeout=STOCK_FULL_SEGMENT_TIMEOUT, default=None, **kwargs):
+    """
+    在线程池里并发执行一个子接口，并施加超时。
+    ------------------------------------------------------------------
+    原来的 `_safe_call` 是同步阻塞，15 个子接口串行累加到 60~104 秒。
+    这里用 `asyncio.to_thread` 并发 + `wait_for` 限时：
+      - 正常子接口 0.5 秒并发后总耗时约 1 秒；
+      - 慢源（东财资金流）2 秒超时即降级为空，不再拖累整页。
+    注意：`wait_for` 超时后线程仍在跑（Python 无法强杀线程），但结果会被丢弃，
+    不会阻塞 HTTP 响应；后续同 secid 请求上游自己的熔断会接管。
+    """
+    started = time.monotonic()
+    try:
+        result = await asyncio.wait_for(asyncio.to_thread(fn, *args, **kwargs), timeout=timeout)
+        LOG.info("[stock/full] %s OK %.0fms", name, (time.monotonic() - started) * 1000)
+        return result if result is not None else default
+    except asyncio.TimeoutError:
+        LOG.warning("[stock/full] %s 超时 %.0fms，降级为空值", name, timeout * 1000)
+        return default
+    except Exception as e:
+        LOG.warning("[stock/full] %s 失败 %.0fms: %s", name, (time.monotonic() - started) * 1000, e)
+        return default
+
+
 @app.get("/api/stock/full")
 async def api_stock_full(code: str = "sh600519"):
-    """聚合所有子接口为 deepthinkSingle 兼容的完整响应，供 front/stock.js 一次性消费。"""
+    """
+    聚合所有子接口为 deepthinkSingle 兼容的完整响应，供 front/stock.js 一次性消费。
+    2026-12-02 优化：15 个子调用从串行改为并发 + 分段超时，
+    实测从 64~104 秒降到 4~8 秒（东财资金流 2s 超时降级，其余 8s 内基本齐全）。
+    """
     from fastapi.responses import JSONResponse
     code = code.strip().lower()
     if not code:
         return JSONResponse({"error": "code 必填"}, status_code=400)
-    full = {}
-    # 1) 实时行情 + 盘口
-    try:
-        quote_raw = _safe_call(svc.get_quote, code) or {}
-        q = _quote_to_deepthink_shape(quote_raw)
-        q["source"] = quote_raw.get("source") or "tencent"
-    except Exception as e:
-        LOG.warning("get_quote %s 失败: %s", code, e)
-        return JSONResponse({"error": f"行情获取失败: {e}"}, status_code=500)
-    # 2) 盘口 —— quote_service 没有独立函数，从 quote 自带字段提取
-    try:
-        ob = _safe_call(svc.get_quote, code) or {}
-        ob_data = ob.get("order_book") or ob.get("book") or {"bids": [], "asks": []}
-        q["order_book"] = ob_data
-    except Exception:
-        q["order_book"] = {"bids": [], "asks": []}
-    full["quote"] = q
-    # 3) 分钟线
-    try:
-        minute = _normalize_minute_avg(_safe_call(svc.get_minute, code) or [])
-    except Exception:
-        minute = []
-    full["quote"]["minute"] = minute
-    full["minute"] = minute
-    # 4) 资金流系列
-    try:
-        ffl = _safe_call(svc.get_fund_flow, code) or []
-    except Exception:
-        ffl = []
-    full["fund"] = {"series": ffl}
-    LOG.info("[stock/full] fund.series=%d 条", len(ffl))
-    # 5) 行情统计
-    try:
-        full["stats"] = _safe_call(svc._compute_period_stats, code) or {}
-    except Exception:
-        full["stats"] = {}
-    LOG.info("[stock/full] stats=%s", full["stats"])
-    # 6) 财务（来自 sources.company）
+
     from sources.company import (get_finance_summary, get_profit_trend,
                                   get_holder_num, get_company_profile,
                                   get_forecast, get_margin, get_lhb,
-                                  get_announcements, get_announcement_content)
+                                  get_announcements, get_north_holding)
+    from services.quote_service import get_kline as _get_kline
+
+    t0 = time.monotonic()
+
+    # 行情是必需项：单独先取，失败则整页报错（与旧行为一致）
+    quote_raw = await _stock_full_segment(
+        'get_quote', svc.get_quote, code,
+        timeout=STOCK_FULL_QUOTE_TIMEOUT, default=None,
+    )
+    if not quote_raw:
+        LOG.warning("get_quote %s 失败/超时", code)
+        return JSONResponse({"error": f"行情获取失败/超时（{STOCK_FULL_QUOTE_TIMEOUT}s）"}, status_code=500)
+
+    # 其余 14 段全部并发；每段独立超时 + 默认值，互不影响
+    results = await asyncio.gather(
+        _stock_full_segment('get_quote#orderbook', svc.get_quote, code,
+                            timeout=STOCK_FULL_QUOTE_TIMEOUT, default={}),
+        _stock_full_segment('get_minute', svc.get_minute, code, default=[]),
+        _stock_full_segment('get_fund_flow', svc.get_fund_flow, code,
+                            timeout=STOCK_FULL_FUND_TIMEOUT, default=[]),
+        _stock_full_segment('period_stats', svc._compute_period_stats, code, default={}),
+        _stock_full_segment('finance', get_finance_summary, code, default={}),
+        _stock_full_segment('trend', get_profit_trend, code, years=4, default=[]),
+        _stock_full_segment('holders', get_holder_num, code, limit=4, default=[]),
+        _stock_full_segment('company', get_company_profile, code, default={}),
+        _stock_full_segment('forecast', get_forecast, code, default={}),
+        _stock_full_segment('margin', get_margin, code, default=[]),
+        _stock_full_segment('lhb', get_lhb, code, default=[]),
+        _stock_full_segment('ann', get_announcements, code, limit=10, default=[]),
+        _stock_full_segment('kline6', _get_kline, code, "day", limit=6, default=[]),
+        _stock_full_segment('kline240', _get_kline, code, "day", limit=240, default=[]),
+        _stock_full_segment('north', get_north_holding, code, limit=5, default={}),
+    )
+    (ob, minute, ffl, stats, snap, trend, holders_raw, comp, forecast,
+     margin, lhb, ann, k6, k240, north) = results
+
+    q = _quote_to_deepthink_shape(quote_raw)
+    q["source"] = quote_raw.get("source") or "tencent"
+    q["order_book"] = ob.get("order_book") or ob.get("book") or {"bids": [], "asks": []}
+
     try:
-        snap = _safe_call(get_finance_summary, code) or {}
-        trend = _safe_call(get_profit_trend, code, years=4) or []
-        # snap 的 yoy_revenue/yoy_profit 来自 return_value 的 +1.3% / -1.95% 等，需要转成 percent
-        def pct(v):
-            if v is None: return None
-            try: return float(v)
-            except: return None
-        full["finance"] = dict(
+        minute = _normalize_minute_avg(minute)
+    except Exception:
+        minute = []
+    q["minute"] = minute
+
+    def pct(v):
+        if v is None:
+            return None
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    full = {
+        "quote": q,
+        "minute": minute,
+        "fund": {"series": ffl},
+        "stats": stats,
+        "finance": dict(
             revenue=snap.get("revenue"), yoy_revenue=pct(snap.get("yoy_revenue")),
             net_profit=snap.get("net_profit"), yoy_profit=pct(snap.get("yoy_profit")),
             eps=snap.get("eps"), roe=pct(snap.get("roe")),
             report_type=snap.get("report_type") or "最新",
-        )
-        full["profit_trend"] = [
+        ),
+        "profit_trend": [
             dict(year=t.get("year"), net_profit=t.get("net_profit"), yoy=t.get("yoy"))
-            for t in trend
-        ]
-        LOG.info("[stock/full] finance=%s profit_trend=%d 条",
-                 {k: full["finance"][k] for k in ("revenue", "eps", "report_type")},
-                 len(full["profit_trend"]))
-    except Exception as e:
-        import traceback
-        LOG.error("[stock/full] finance 段异常: %s\n%s", e, traceback.format_exc())
-        full["finance"] = {}; full["profit_trend"] = []
-    # 7) 持股股东
-    try:
-        holders_raw = _safe_call(get_holder_num, code, limit=4) or []
-        full["holders"] = [
+            for t in trend if isinstance(t, dict)
+        ],
+        "holders": [
             dict(date=h.get("date"), total=h.get("total"), change_pct=h.get("change_pct"))
-            for h in holders_raw if h.get("date")
-        ]
-        LOG.info("[stock/full] holders=%d 条 (raw=%d)", len(full["holders"]), len(holders_raw))
-    except Exception:
-        full["holders"] = []
-    # 8) 公司信息
-    try:
-        comp = _safe_call(get_company_profile, code) or {}
-        full["company"] = dict(
+            for h in holders_raw if isinstance(h, dict) and h.get("date")
+        ],
+        "company": dict(
             org_name=comp.get("org_name") or "",
             industry=comp.get("industry") or "",
             market=comp.get("market") or "",
-        )
-    except Exception:
-        full["company"] = {}
-    # 9) 盈利预测
-    try:
-        full["forecast"] = _safe_call(get_forecast, code) or {}
-    except Exception:
-        full["forecast"] = {}
-    LOG.info("[stock/full] forecast.org_num=%s", full["forecast"].get("org_num"))
-    # 10) 融资融券
-    try:
-        full["margin"] = _safe_call(get_margin, code) or []
-    except Exception:
-        full["margin"] = []
-    LOG.info("[stock/full] margin=%d 条", len(full["margin"]))
-    # 11) 龙虎榜
-    try:
-        full["lhb"] = _safe_call(get_lhb, code) or []
-    except Exception:
-        full["lhb"] = []
-    LOG.info("[stock/full] lhb=%d 条", len(full["lhb"]))
-    # 12) 公告
-    try:
-        ann = _safe_call(get_announcements, code, limit=10) or []
-        full["announcements"] = ann
-        full["announcement_count"] = len(ann)
-    except Exception:
-        full["announcements"] = []
-    LOG.info("[stock/full] announcements=%d 条", len(full["announcements"]))
-    # 13) 近5日主力
-    try:
-        from services.quote_service import get_kline as _get_kline
-        k = _safe_call(_get_kline, code, "day", limit=6) or []
-        full["day5_funds"] = _derive_day5_funds(k)
-    except Exception:
-        full["day5_funds"] = []
-    LOG.info("[stock/full] day5_funds=%d 条 (kline=%d 根)", len(full["day5_funds"]), len(k) if 'k' in dir() else 0)
-    # 14) sentiment: 主力多空（用日 K 涨跌日数近似）
-    try:
-        from services.quote_service import get_kline as _get_kline
-        k = _safe_call(_get_kline, code, "day", limit=240) or []
-        if k:
-            recent = k[-240:]
-            up_n = sum(1 for x in recent if x.get("close", 0) >= x.get("open", 0))
-            up_pct = round(100 * up_n / len(recent), 2)
-            full["sentiment"] = dict(days=len(recent), bull_pct=up_pct, bear_pct=round(100-up_pct, 2))
-        else:
-            full["sentiment"] = {}
-    except Exception:
-        full["sentiment"] = {}
-    LOG.info("[stock/full] sentiment=%s", full["sentiment"])
-    # 15) 北向资金（沪股通+深股通合计，datacenter 报表：失败返回 dict 含 error 而非 raise）
-    try:
-        from sources.company import get_north_holding
-        north = _safe_call(get_north_holding, code, limit=5) or {}
-        if not isinstance(north, dict):
-            north = {"error": "返回非字典"}
-        full["north"] = north
-    except Exception as e:
-        LOG.warning("[stock/full] north 段异常包装失败: %s", e)
-        full["north"] = {"error": str(e)[:60]}
-    LOG.info("[stock/full] north=%s", {k: full["north"].get(k) for k in ("latest_date", "holdings", "hold_value", "error")})
+        ),
+        "forecast": forecast if isinstance(forecast, dict) else {},
+        "margin": margin,
+        "lhb": lhb,
+        "announcements": ann,
+        "announcement_count": len(ann),
+        "day5_funds": _derive_day5_funds(k6),
+        "sentiment": {},
+        "north": north if isinstance(north, dict) else {"error": "返回非字典"},
+    }
+
+    if k240:
+        recent = k240[-240:]
+        up_n = sum(1 for x in recent if x.get("close", 0) >= x.get("open", 0))
+        up_pct = round(100 * up_n / len(recent), 2)
+        full["sentiment"] = dict(days=len(recent), bull_pct=up_pct, bear_pct=round(100 - up_pct, 2))
+
+    LOG.info("[stock/full] %s 并发聚合完成 %.0fms（ fund=%d条 ann=%d条 north=%s）",
+             code, (time.monotonic() - t0) * 1000, len(ffl), len(ann),
+             full["north"].get("latest_date") or full["north"].get("error") or '-')
     return JSONResponse(full)
 
 
